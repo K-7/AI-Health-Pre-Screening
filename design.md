@@ -1,335 +1,574 @@
-# AI Health Pre-Screening (Rural Focus) — System Design
+# AI Health Pre-Screening — System Design
 
 ## 1. Architecture Overview
 
-The system follows a **modular, microservices-based architecture** with a voice-first mobile client. It is designed for low-bandwidth environments with offline-first capabilities.
+The system follows a **Cloud-First Microservices** architecture. A Flutter-based cross-platform app communicates with backend microservices through an API Gateway. Each service is independently deployable and scalable.
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                    Mobile Client (Android)               │
-│  ┌───────────┐  ┌──────────┐  ┌────────────────────┐   │
-│  │ Voice UI  │  │ Offline  │  │ Bluetooth Device   │   │
-│  │ Engine    │  │ Cache    │  │ Integration        │   │
-│  └─────┬─────┘  └────┬─────┘  └─────────┬──────────┘   │
-└────────┼──────────────┼──────────────────┼──────────────┘
-         │              │                  │
-         ▼              ▼                  ▼
-┌─────────────────────────────────────────────────────────┐
-│                      API Gateway                         │
-│              (Rate Limiting, Auth, Routing)               │
-└──────────┬──────────┬──────────┬──────────┬─────────────┘
-           │          │          │          │
-     ┌─────▼───┐ ┌───▼────┐ ┌──▼───┐ ┌───▼──────┐
-     │ Voice   │ │ Triage │ │ PHC  │ │ Reminder │
-     │ Service │ │ Engine │ │ Svc  │ │ Service  │
-     └─────┬───┘ └───┬────┘ └──┬───┘ └───┬──────┘
-           │          │         │          │
-           ▼          ▼         ▼          ▼
-┌─────────────────────────────────────────────────────────┐
-│                   Data Layer                              │
-│   PostgreSQL  │  Redis Cache  │  Object Storage          │
-└─────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│                        Flutter App                              │
+│  ┌────────────────┐  ┌────────────────┐  ┌──────────────────┐  │
+│  │  Patient Mode   │  │  Nurse Mode    │  │ Doctor Dashboard │  │
+│  └───────┬────────┘  └───────┬────────┘  └────────┬─────────┘  │
+└──────────┼───────────────────┼────────────────────┼─────────────┘
+           │                   │                    │
+           ▼                   ▼                    ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                   API Gateway (Kong / Nginx)                    │
+│            Authentication · Rate Limiting · Routing             │
+└──────┬──────────┬──────────┬──────────┬──────────┬──────────────┘
+       │          │          │          │          │
+       ▼          ▼          ▼          ▼          ▼
+ ┌──────────┐ ┌──────────┐ ┌────────┐ ┌────────┐ ┌────────────┐
+ │   Auth   │ │Screening │ │Clinical│ │Notifi- │ │   ABDM     │
+ │ Service  │ │ Service  │ │Decision│ │cation  │ │  Bridge    │
+ │          │ │  (LLM)   │ │Service │ │Service │ │  Service   │
+ └────┬─────┘ └────┬─────┘ └───┬────┘ └───┬────┘ └─────┬──────┘
+      │            │           │           │            │
+      ▼            ▼           ▼           ▼            ▼
+ ┌─────────────────────────────────────────────────────────────┐
+ │                     Data Layer                               │
+ │  PostgreSQL (primary)  ·  Redis (cache/sessions)  ·  S3     │
+ └─────────────────────────────────────────────────────────────┘
 ```
 
-## 2. Component Design
+## 2. Microservices
 
-### 2.1 Mobile Client
+### 2.1 Auth Service
 
-**Technology**: Android (Kotlin) with Jetpack Compose
+**Responsibility**: User identity, authentication, and authorization.
 
-| Component               | Responsibility                                    |
-| ------------------------ | ------------------------------------------------- |
-| Voice UI Engine          | Manages mic input, playback, and conversation flow |
-| Offline Cache            | SQLite-based local store for offline triage        |
-| BLE Device Manager       | Connects to Bluetooth medical peripherals          |
-| Sync Manager             | Queues data for upload when connectivity returns   |
+| Aspect | Detail |
+|--------|--------|
+| **Authentication** | Phone + OTP (via SMS gateway), ABHA ID verification |
+| **Authorization** | Role-based access control (Patient, Nurse, Doctor, Admin) |
+| **Sessions** | JWT tokens stored in Redis, short-lived access + long-lived refresh tokens |
+| **Tech** | Node.js / Express or Python FastAPI |
 
-**Key Design Decisions**:
-- Voice-first: UI is minimal — large buttons for start/stop, visual feedback for listening state.
-- Offline triage uses a pre-downloaded decision-tree model (~5 MB).
-- Audio is compressed (Opus codec) before transmission to minimize bandwidth.
+**Key APIs**:
+- `POST /auth/otp/request` — send OTP to phone number
+- `POST /auth/otp/verify` — verify OTP, return JWT
+- `POST /auth/abha/link` — link ABHA ID to user account
+- `GET /auth/user/profile` — get user profile and role
+- `PUT /auth/user/role` — assign/update role (admin only)
 
-### 2.2 Voice Service
+### 2.2 Screening Service
 
-**Responsibility**: Speech-to-Text (STT) and Text-to-Speech (TTS) in local languages.
+**Responsibility**: Voice-based symptom collection and vitals capture via LLM-powered conversation.
 
+| Aspect | Detail |
+|--------|--------|
+| **Voice Input** | Speech-to-Text (Google Cloud Speech / Azure Speech) |
+| **Conversation Engine** | LLM (Claude / GPT / open-source medical model) with structured prompts |
+| **Symptom Extraction** | LLM extracts structured symptom data, maps to ICD-10/SNOMED-CT codes |
+| **Vitals Validation** | Rule-based validation against clinically plausible ranges |
+| **Tech** | Python FastAPI |
+
+**Key APIs**:
+- `POST /screening/session/start` — start a new screening session (patient or nurse mode)
+- `POST /screening/session/{id}/voice` — submit voice audio chunk, receive transcription + AI response
+- `POST /screening/session/{id}/text` — text fallback input
+- `POST /screening/session/{id}/vitals` — submit vitals data
+- `GET /screening/session/{id}/summary` — get structured screening summary
+- `POST /screening/session/{id}/confirm` — patient/nurse confirms the summary
+
+**Conversation Flow**:
 ```
-Audio Input ──► STT Engine ──► Text (local language)
-                                     │
-                                     ▼
-                              Translation Layer
-                              (local → English, if needed)
-                                     │
-                                     ▼
-                              Triage Engine
-                                     │
-                                     ▼
-                              Translation Layer
-                              (English → local)
-                                     │
-                                     ▼
-Response Text ◄── TTS Engine ◄──────┘
-```
-
-**Technology Options**:
-| Function     | Primary                         | Fallback             |
-| ------------ | ------------------------------- | -------------------- |
-| STT          | Google Cloud Speech-to-Text     | Whisper (self-hosted) |
-| TTS          | Google Cloud TTS / AI4Bharat    | eSpeak + Piper       |
-| Translation  | IndicTrans2 (AI4Bharat)         | Google Translate API  |
-
-**Language Support Strategy**:
-- Use **AI4Bharat** models (IndicTrans2, IndicWav2Vec) for Indian language support.
-- Maintain language packs that can be downloaded on-device for offline STT/TTS.
-
-### 2.3 Triage Engine
-
-**Responsibility**: Conduct symptom interview, assess risk, and generate recommendations.
-
-**Architecture**: Rule-based decision trees augmented with an LLM for natural conversation.
-
-```
-┌──────────────────────────────────────────────┐
-│              Triage Engine                     │
-│                                               │
-│  ┌─────────────────┐  ┌───────────────────┐  │
-│  │ Conversation     │  │ Risk Assessment   │  │
-│  │ Manager (LLM)    │  │ Engine (Rules)    │  │
-│  │                  │  │                   │  │
-│  │ - Guides Q&A     │  │ - Fever scoring   │  │
-│  │ - Extracts data  │  │ - Diabetes risk   │  │
-│  │ - Handles        │  │ - BP risk         │  │
-│  │   ambiguity      │  │ - Emergency flags │  │
-│  └────────┬─────────┘  └────────┬──────────┘  │
-│           │                      │             │
-│           ▼                      ▼             │
-│  ┌──────────────────────────────────────────┐ │
-│  │         Clinical Knowledge Base           │ │
-│  │   (Validated symptom-condition mappings)   │ │
-│  └──────────────────────────────────────────┘ │
-└──────────────────────────────────────────────┘
-```
-
-**Triage Flow**:
-
-1. **Greeting & Language Detection** — Identify user's preferred language.
-2. **Vital Collection** — Guide user through vitals one by one.
-3. **Symptom Interview** — Ask about chief complaints, duration, severity.
-4. **Risk Scoring** — Apply clinical rules to collected data.
-5. **Recommendation** — Provide risk level, advice, and PHC suggestion.
-
-**Risk Scoring Rules (Examples)**:
-
-| Condition | Parameter          | Low          | Medium         | High / Emergency     |
-| --------- | ------------------ | ------------ | -------------- | -------------------- |
-| Fever     | Temperature        | 99–100°F     | 100–103°F      | >103°F or >3 days    |
-| Diabetes  | Fasting Blood Sugar | <100 mg/dL   | 100–125 mg/dL  | ≥126 mg/dL          |
-| BP        | Systolic / Diastolic | <120 / <80  | 120–139 / 80–89 | ≥140 / ≥90          |
-
-### 2.4 PHC Locator Service
-
-**Responsibility**: Find and recommend nearest health facilities.
-
-**Data Sources**:
-- National Health Mission facility registry
-- Manual curation for uncovered areas
-- Community-sourced updates
-
-**Logic**:
-```
-User Location (GPS / manual input)
-        │
-        ▼
-  Geospatial Query (PostGIS)
-  ── Find PHCs within 25 km radius
-        │
-        ▼
-  Rank by: distance, services available, operational status
-        │
-        ▼
-  Return top 3 PHCs with:
-    - Name, address, phone
-    - Distance & estimated travel time
-    - Available services
-    - Operating hours
-```
-
-### 2.5 Medication Reminder Service
-
-**Responsibility**: Schedule and deliver medication reminders.
-
-**Reminder Delivery Channels** (priority order):
-1. Push notification (if app is installed)
-2. Voice call (via telephony API — Exotel / Twilio)
-3. SMS (via SMS gateway)
-
-**Escalation Logic**:
-```
-Reminder Sent
+Start Session
     │
-    ├── Acknowledged → Log adherence ✓
+    ▼
+Greeting & Mode Detection (patient self-service / nurse-assisted)
     │
-    └── No response (30 min)
-            │
-            ├── Retry (up to 2 times)
-            │
-            └── After 3 misses → Notify ASHA worker / caregiver
+    ▼
+Chief Complaint ──► "What brings you in today?"
+    │
+    ▼
+Symptom Deep-Dive ──► Duration, severity, onset, associated symptoms
+    │
+    ▼
+Medical History ──► Existing conditions, allergies, current medications
+    │
+    ▼
+Vitals Prompt ──► Guide vitals entry (or auto-receive from nurse mode)
+    │
+    ▼
+Summary & Confirmation ──► Display structured summary, confirm with user
+    │
+    ▼
+Submit to Clinical Decision Service
 ```
 
-**Technology**: Job scheduler (Bull / Agenda.js) backed by Redis for reliable delivery.
+### 2.3 Clinical Decision Service
+
+**Responsibility**: Risk assessment, lab recommendations, and care plan generation.
+
+| Aspect | Detail |
+|--------|--------|
+| **Risk Engine** | LLM analyzes symptoms + vitals → risk tier (Low/Medium/High/Emergency) with reasoning |
+| **Lab Recommender** | LLM suggests labs based on differential diagnosis with clinical justification |
+| **Care Plan Generator** | LLM synthesizes all data → medications, dosage, follow-up, lifestyle advice |
+| **Safety Layer** | All outputs tagged as "AI-suggested", require doctor approval |
+| **Tech** | Python FastAPI |
+
+**Key APIs**:
+- `POST /clinical/assess` — submit screening data, receive risk assessment
+- `GET /clinical/assessment/{id}` — get risk assessment details
+- `POST /clinical/labs/recommend` — generate lab recommendations
+- `POST /clinical/labs/{id}/results` — submit lab results
+- `POST /clinical/careplan/generate` — generate care plan from all available data
+- `GET /clinical/careplan/{id}` — get care plan details
+
+**Risk Categorization Logic**:
+```
+Input: symptoms[] + vitals{} + medical_history{}
+    │
+    ▼
+LLM Analysis with Clinical Prompt
+    │
+    ├── Emergency: Life-threatening indicators
+    │   (chest pain + abnormal vitals, severe breathing difficulty,
+    │    stroke symptoms, very high/low BP, very high fever + altered consciousness)
+    │   → Immediate doctor alert, bypass queue
+    │
+    ├── High: Significant clinical concern
+    │   (multiple abnormal vitals, high fever with severe symptoms,
+    │    concerning symptom combinations)
+    │   → Priority queue placement
+    │
+    ├── Medium: Moderate concern, needs evaluation
+    │   (single abnormal vital, persistent symptoms, chronic condition flare-up)
+    │   → Standard queue placement
+    │
+    └── Low: Minor concern
+        (mild symptoms, all vitals normal, common ailments)
+        → Standard queue placement
+```
+
+### 2.4 Doctor Review Service
+
+**Responsibility**: Review queue management for doctor approvals.
+
+| Aspect | Detail |
+|--------|--------|
+| **Queue Management** | Priority-sorted queue (Emergency > High > Medium > Low) |
+| **Review Actions** | Approve / Modify / Reject for lab prescriptions and care plans |
+| **Tracking** | Turnaround time monitoring, SLA alerts for pending items |
+| **Tech** | Python FastAPI or Node.js |
+
+**Key APIs**:
+- `GET /review/queue` — get pending review items (filtered by doctor, priority, type)
+- `GET /review/item/{id}` — get full review item with patient context
+- `POST /review/item/{id}/approve` — approve as-is
+- `POST /review/item/{id}/modify` — approve with modifications
+- `POST /review/item/{id}/reject` — reject with reason
+- `GET /review/patient/{id}/history` — get full patient history for context
+- `GET /review/stats` — review turnaround stats and pending counts
+
+### 2.5 Notification Service
+
+**Responsibility**: Medication reminders, doctor alerts, and patient notifications.
+
+| Aspect | Detail |
+|--------|--------|
+| **Push Notifications** | Firebase Cloud Messaging (FCM) for Flutter app |
+| **SMS** | SMS gateway (e.g., Twilio, MSG91 for India) |
+| **Medication Reminders** | Scheduled jobs based on care plan medication schedule |
+| **Escalation** | Alert nurse/doctor on repeated missed medications |
+| **Tech** | Node.js with Bull/BullMQ for job scheduling |
+
+**Key APIs**:
+- `POST /notifications/reminder/schedule` — schedule medication reminders from care plan
+- `POST /notifications/reminder/{id}/confirm` — patient confirms medication intake
+- `POST /notifications/alert/doctor` — send emergency alert to doctor
+- `GET /notifications/patient/{id}` — get notification history for patient
+
+### 2.6 ABDM Bridge Service
+
+**Responsibility**: Integration with ABDM ecosystem (Ayushman Bharat Digital Mission).
+
+| Aspect | Detail |
+|--------|--------|
+| **HIP Registration** | Register as Health Information Provider |
+| **ABHA Verification** | Verify and link ABHA IDs via ABDM APIs |
+| **Data Push** | Push health records (FHIR R4) to ABDM Health Information Exchange |
+| **Consent Management** | Implement ABDM consent framework for data sharing |
+| **Data Pull** | Pull patient records from ABDM (with consent) |
+| **Tech** | Python FastAPI with FHIR libraries (fhir.resources) |
+
+**Key APIs**:
+- `POST /abdm/abha/verify` — verify ABHA ID
+- `POST /abdm/records/push` — push health record to ABDM
+- `POST /abdm/consent/request` — request patient consent for data access
+- `GET /abdm/records/pull/{abha_id}` — pull patient records from ABDM (with consent)
+
+**FHIR Resource Mapping**:
+
+| System Entity | FHIR Resource |
+|---------------|---------------|
+| Patient | Patient |
+| Screening Session | Encounter |
+| Symptoms | Condition / Observation |
+| Vitals | Observation (vital-signs) |
+| Lab Prescriptions | ServiceRequest |
+| Lab Results | DiagnosticReport / Observation |
+| Care Plan | CarePlan |
+| Medications | MedicationRequest |
 
 ## 3. Data Model
 
 ### 3.1 Core Entities
 
 ```
-┌──────────────┐     ┌──────────────────┐     ┌─────────────────┐
-│    User       │     │  ScreeningSession │     │   Vital          │
-├──────────────┤     ├──────────────────┤     ├─────────────────┤
-│ id            │──┐  │ id                │──┐  │ id               │
-│ phone_number  │  │  │ user_id           │  │  │ session_id       │
-│ name          │  │  │ timestamp         │  │  │ type (enum)      │
-│ age           │  │  │ language          │  │  │ value            │
-│ gender        │  │  │ risk_summary      │  │  │ unit             │
-│ village       │  └──│ recommended_phc_id│  └──│ recorded_at      │
-│ district      │     │ status            │     │ source (manual/  │
-│ language_pref │     └──────────────────┘     │   device)         │
-└──────────────┘                               └─────────────────┘
+┌──────────────┐     ┌──────────────────┐     ┌──────────────────┐
+│    User       │     │   Screening      │     │  Risk Assessment │
+├──────────────┤     │   Session        │     ├──────────────────┤
+│ id           │     ├──────────────────┤     │ id               │
+│ phone        │     │ id               │     │ session_id (FK)  │
+│ abha_id      │◄────│ patient_id (FK)  │────►│ risk_tier        │
+│ role         │     │ nurse_id (FK)    │     │ reasoning        │
+│ name         │     │ mode             │     │ created_at       │
+│ created_at   │     │ status           │     └──────────────────┘
+└──────────────┘     │ created_at       │
+                     └──────────────────┘
+                            │
+               ┌────────────┼────────────┐
+               ▼            ▼            ▼
+    ┌──────────────┐ ┌──────────┐ ┌──────────────┐
+    │   Symptom    │ │  Vital   │ │  Conversation│
+    ├──────────────┤ ├──────────┤ │  Log         │
+    │ id           │ │ id       │ ├──────────────┤
+    │ session_id   │ │ session_ │ │ id           │
+    │ icd10_code   │ │ id       │ │ session_id   │
+    │ snomed_code  │ │ type     │ │ role         │
+    │ description  │ │ value    │ │ content      │
+    │ severity     │ │ unit     │ │ audio_url    │
+    │ duration     │ │ captured │ │ timestamp    │
+    └──────────────┘ │ _by     │ └──────────────┘
+                     └──────────┘
 
-┌──────────────────┐     ┌──────────────────┐
-│   Medication      │     │      PHC          │
-├──────────────────┤     ├──────────────────┤
-│ id                │     │ id                │
-│ user_id           │     │ name              │
-│ name              │     │ address           │
-│ dosage            │     │ latitude          │
-│ schedule_time     │     │ longitude         │
-│ frequency         │     │ phone             │
-│ start_date        │     │ services[]        │
-│ end_date          │     │ operating_hours   │
-└──────────────────┘     └──────────────────┘
+┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐
+│ Lab Prescription │     │   Lab Result     │     │    Care Plan     │
+├──────────────────┤     ├──────────────────┤     ├──────────────────┤
+│ id               │     │ id               │     │ id               │
+│ session_id (FK)  │     │ prescription_    │     │ session_id (FK)  │
+│ test_name        │────►│ id (FK)          │     │ diagnosis        │
+│ justification    │     │ result_value     │     │ medications[]    │
+│ status           │     │ reference_range  │     │ follow_up_date   │
+│ reviewed_by (FK) │     │ entered_by (FK)  │     │ lifestyle_advice │
+│ review_notes     │     │ entered_at       │     │ status           │
+│ reviewed_at      │     └──────────────────┘     │ reviewed_by (FK) │
+└──────────────────┘                               │ review_notes     │
+                                                   │ reviewed_at      │
+┌──────────────────┐                               └──────────────────┘
+│ Med Reminder     │
+├──────────────────┤
+│ id               │
+│ careplan_id (FK) │
+│ medication_name  │
+│ dosage           │
+│ schedule_time    │
+│ status           │
+│ confirmed_at     │
+└──────────────────┘
 ```
 
-### 3.2 Database Choice
+### 3.2 Status Enums
 
-| Store       | Purpose                                      |
-| ----------- | -------------------------------------------- |
-| PostgreSQL  | User data, sessions, medications, PHC registry |
-| PostGIS     | Geospatial queries for PHC lookup             |
-| Redis       | Session cache, reminder job queue             |
-| SQLite      | On-device offline storage                     |
+| Entity | Statuses |
+|--------|----------|
+| Screening Session | `in_progress` → `symptoms_collected` → `vitals_collected` → `completed` |
+| Lab Prescription | `ai_recommended` → `pending_review` → `approved` / `modified` / `rejected` |
+| Lab Result | `pending` → `received` |
+| Care Plan | `ai_generated` → `pending_review` → `approved` / `modified` / `rejected` → `delivered` |
+| Med Reminder | `scheduled` → `sent` → `confirmed` / `missed` |
 
-## 4. API Design
+### 3.3 Database Choice
 
-### 4.1 Key Endpoints
+| Store | Purpose |
+|-------|---------|
+| PostgreSQL | Users, sessions, clinical data, care plans, audit logs |
+| Redis | Session cache, JWT store, job queues, rate limiting |
+| S3 / Blob Storage | Voice recordings, documents, exported reports |
+
+## 4. Flutter App Design
+
+### 4.1 App Structure
 
 ```
-POST   /api/v1/auth/otp/send          # Send OTP to phone
-POST   /api/v1/auth/otp/verify        # Verify OTP, return JWT
-
-POST   /api/v1/screening/start         # Begin a new screening session
-POST   /api/v1/screening/{id}/vitals   # Submit vitals for a session
-POST   /api/v1/screening/{id}/symptoms # Submit symptom responses
-GET    /api/v1/screening/{id}/result   # Get triage result & recommendation
-
-POST   /api/v1/voice/stt               # Upload audio, get transcription
-POST   /api/v1/voice/tts               # Send text, get audio response
-
-GET    /api/v1/phc/nearby?lat=&lon=    # Find nearby PHCs
-GET    /api/v1/phc/{id}                # PHC details
-
-POST   /api/v1/medications              # Register a medication
-GET    /api/v1/medications              # List user medications
-DELETE /api/v1/medications/{id}         # Remove a medication
-
-GET    /api/v1/users/me/history         # Screening history
+lib/
+├── main.dart
+├── app/
+│   ├── routes.dart
+│   └── theme.dart
+├── core/
+│   ├── api/                  # API client, interceptors
+│   ├── auth/                 # Auth state, token management
+│   └── models/               # Shared data models
+├── features/
+│   ├── auth/                 # Login, OTP verification, ABHA linking
+│   ├── screening/
+│   │   ├── patient_mode/     # Self-service voice screening
+│   │   └── nurse_mode/       # Nurse-assisted screening
+│   ├── vitals/               # Vitals entry and validation
+│   ├── doctor_dashboard/     # Review queue, approval workflow
+│   ├── care_plan/            # Care plan view for patients
+│   ├── reminders/            # Medication reminder management
+│   └── profile/              # User profile, health history
+└── shared/
+    ├── widgets/              # Reusable UI components
+    └── utils/                # Helpers, formatters
 ```
 
-### 4.2 Voice Conversation WebSocket
+### 4.2 Key Screens
+
+| Screen | Role | Description |
+|--------|------|-------------|
+| Login | All | Phone + OTP login, ABHA linking option |
+| Home (Patient) | Patient | Start screening, view care plans, medication reminders |
+| Voice Screening | Patient | Voice conversation interface with transcript display |
+| Home (Nurse) | Nurse | Patient queue, start nurse-assisted screening |
+| Nurse Screening | Nurse | Guided interview + vitals entry form |
+| Doctor Dashboard | Doctor | Review queue with priority sorting and filters |
+| Review Detail | Doctor | Full patient context + AI recommendation + approve/modify/reject |
+| Care Plan View | Patient | Finalized care plan with medications and follow-ups |
+| Medication Reminders | Patient | List of scheduled reminders, confirm intake |
+| Health History | Patient | Past screenings, care plans, lab results |
+
+### 4.3 Voice Interface
+
+```
+┌─────────────────────────────┐
+│     AI Health Assistant      │
+│                              │
+│  ┌───────────────────────┐  │
+│  │                       │  │
+│  │   Conversation        │  │
+│  │   Transcript          │  │
+│  │   (scrollable)        │  │
+│  │                       │  │
+│  │  AI: What brings you  │  │
+│  │      in today?        │  │
+│  │                       │  │
+│  │  You: I've had a      │  │
+│  │       headache for    │  │
+│  │       3 days...       │  │
+│  │                       │  │
+│  └───────────────────────┘  │
+│                              │
+│  ┌───────────────────────┐  │
+│  │ Extracted so far:     │  │
+│  │ • Headache (3 days)   │  │
+│  │ • Moderate severity   │  │
+│  └───────────────────────┘  │
+│                              │
+│      [ Hold to Speak ]       │
+│     [Type instead]           │
+└─────────────────────────────┘
+```
+
+## 5. LLM Integration Design
+
+### 5.1 Prompt Architecture
+
+The LLM is used in three distinct contexts, each with a specialized system prompt:
+
+**Symptom Collection Prompt**:
+- Role: empathetic clinical interviewer
+- Instructions: ask one question at a time, cover chief complaint → duration → severity → associated symptoms → history
+- Output: structured JSON with extracted symptoms alongside conversational response
+- Guardrails: never diagnose, never prescribe, always refer to doctor
+
+**Risk Assessment Prompt**:
+- Input: structured symptoms + vitals
+- Output: risk tier + reasoning + differential diagnosis candidates
+- Instructions: follow established clinical triage protocols, err on the side of caution
+
+**Care Plan Generation Prompt**:
+- Input: symptoms + vitals + risk assessment + lab results
+- Output: structured care plan (diagnosis, medications, follow-up, lifestyle advice)
+- Instructions: generate evidence-based recommendations, include dosage guidelines from standard formularies
+
+### 5.2 LLM Safety Guardrails
+
+- All LLM outputs pass through a validation layer before reaching any user
+- Medication recommendations are cross-checked against a drug interaction database
+- Dosage values are validated against standard ranges
+- Emergency keywords in patient speech trigger immediate escalation regardless of LLM output
+- Every LLM call is logged (input + output + latency) for audit and improvement
+
+## 6. ABDM Integration Design
+
+### 6.1 Integration Architecture
+
+```
+┌─────────────┐         ┌──────────────┐         ┌──────────────┐
+│  ABDM Bridge │────────►│  ABDM Gateway │────────►│  ABDM Cloud  │
+│  Service     │◄────────│  (NHA)       │◄────────│  (HIE/CM)    │
+└──────┬──────┘         └──────────────┘         └──────────────┘
+       │
+       │  FHIR R4
+       │
+       ▼
+┌──────────────┐
+│  Internal    │
+│  Services    │
+└──────────────┘
+```
+
+### 6.2 Key ABDM Flows
+
+**Health Record Push (after care plan approval)**:
+1. Doctor approves care plan → event triggers ABDM Bridge
+2. Bridge converts internal data → FHIR R4 Bundle (Patient, Encounter, Conditions, Observations, CarePlan, MedicationRequests)
+3. Bridge pushes bundle to ABDM Health Information Exchange
+4. ABDM links records to patient's ABHA ID
+
+**Patient Record Pull (during screening)**:
+1. Patient consents to data pull via ABDM consent framework
+2. Bridge requests records from ABDM linked to patient's ABHA ID
+3. Retrieved records (past conditions, medications, allergies) are fed into Clinical Decision Service for context
+
+### 6.3 Consent Management
+
+- ABDM requires explicit patient consent for every data share
+- Consent artifacts are stored with expiry dates
+- Patients can revoke consent at any time via the app
+- Consent status is checked before every data push/pull operation
+
+## 7. Infrastructure & Deployment
+
+### 7.1 Cloud Infrastructure
+
+| Component | Technology |
+|-----------|-----------|
+| **Cloud Provider** | AWS (Mumbai region) or Azure (Central India) — Indian data centers for DPDPA compliance |
+| **Container Orchestration** | Kubernetes (EKS/AKS) |
+| **API Gateway** | Kong or AWS API Gateway |
+| **Database** | Amazon RDS PostgreSQL / Azure Database for PostgreSQL |
+| **Cache** | Amazon ElastiCache Redis / Azure Cache for Redis |
+| **Object Storage** | S3 / Azure Blob Storage (voice recordings, documents) |
+| **Message Queue** | RabbitMQ or Amazon SQS (inter-service communication) |
+| **LLM Hosting** | API-based (Claude API / Azure OpenAI) or self-hosted open-source model |
+| **Speech-to-Text** | Google Cloud Speech-to-Text or Azure Speech Services |
+| **SMS Gateway** | MSG91 or Twilio (for OTP and medication reminders) |
+| **Push Notifications** | Firebase Cloud Messaging (FCM) |
+| **CI/CD** | GitHub Actions → Docker → Kubernetes |
+| **Monitoring** | Prometheus + Grafana (metrics), ELK Stack (logs) |
+
+### 7.2 Deployment Topology
+
+```
+┌─────────────────────────────────────────────┐
+│             Kubernetes Cluster               │
+│                                              │
+│  ┌─────────┐ ┌─────────┐ ┌─────────┐       │
+│  │  Auth    │ │Screening│ │Clinical │       │
+│  │ (2 pods) │ │(3 pods) │ │(2 pods) │       │
+│  └─────────┘ └─────────┘ └─────────┘       │
+│                                              │
+│  ┌─────────┐ ┌─────────┐ ┌─────────┐       │
+│  │ Doctor  │ │ Notif.  │ │  ABDM   │       │
+│  │ Review  │ │(2 pods) │ │ Bridge  │       │
+│  │(2 pods) │ └─────────┘ │(2 pods) │       │
+│  └─────────┘              └─────────┘       │
+│                                              │
+│  ┌──────────────────────────────────┐       │
+│  │        Ingress Controller         │       │
+│  └──────────────────────────────────┘       │
+└─────────────────────────────────────────────┘
+         │              │              │
+         ▼              ▼              ▼
+    PostgreSQL       Redis         S3/Blob
+    (Primary +     (Cluster)      Storage
+     Read Replica)
+```
+
+## 8. Security Design
+
+### 8.1 Authentication & Authorization Flow
+
+```
+Client → API Gateway → JWT Validation → Service
+                           │
+                           ▼
+                     Token contains:
+                     - user_id
+                     - role (patient/nurse/doctor/admin)
+                     - hospital_id
+                     - permissions[]
+```
+
+### 8.2 Data Protection
+
+| Layer | Measure |
+|-------|---------|
+| **Network** | TLS 1.2+ for all communication, VPC isolation for services |
+| **Application** | JWT with short expiry (15 min access, 7 day refresh), RBAC on every endpoint |
+| **Database** | AES-256 encryption at rest, field-level encryption for sensitive PHI |
+| **Storage** | Encrypted S3 buckets for voice recordings, pre-signed URLs with expiry |
+| **Audit** | Every data access logged with user, timestamp, action, and resource |
+| **Compliance** | Automated PHI detection in logs, data retention policies, consent records |
+
+### 8.3 Voice Data Handling
+
+- Voice recordings are encrypted immediately upon capture
+- Stored in encrypted object storage with access-controlled pre-signed URLs
+- Retention period configurable per hospital policy (default: 90 days)
+- Patient can request deletion of voice recordings at any time
+- Voice data is never used for model training without explicit separate consent
+
+## 9. Inter-Service Communication
+
+### 9.1 Synchronous (REST)
+
+Used for: real-time request-response (e.g., screening session interactions, doctor review actions).
+
+### 9.2 Asynchronous (Message Queue)
+
+Used for: event-driven workflows that don't need immediate response.
+
+| Event | Producer | Consumer | Queue |
+|-------|----------|----------|-------|
+| `screening.completed` | Screening Service | Clinical Decision Service | `clinical-assessment` |
+| `risk.assessed` | Clinical Decision Service | Doctor Review Service, Notification Service | `review-queue` |
+| `review.approved` | Doctor Review Service | Notification Service, ABDM Bridge | `post-review` |
+| `careplan.approved` | Doctor Review Service | Notification Service, ABDM Bridge | `post-review` |
+| `lab.results.received` | Clinical Decision Service | Clinical Decision Service (care plan gen) | `lab-processing` |
+| `medication.missed` | Notification Service | Notification Service (escalation) | `escalation` |
+
+### 9.3 Voice Conversation WebSocket
 
 For real-time voice interaction, a WebSocket connection handles streaming audio:
 
 ```
-ws://api/v1/voice/conversation
+wss://api/v1/voice/conversation
 
 Client → Server: binary audio frames (Opus encoded)
-Server → Client: JSON { "transcript": "...", "response_audio": "base64...", "next_prompt": "..." }
+Server → Client: JSON { "transcript": "...", "response_text": "...", "extracted_symptoms": [...] }
 ```
 
-## 5. Tech Stack Summary
+## 10. Monitoring & Observability
 
-| Layer          | Technology                                  |
-| -------------- | ------------------------------------------- |
-| Mobile App     | Android (Kotlin), Jetpack Compose           |
-| Backend        | Node.js (Express) or Python (FastAPI)       |
-| Voice / NLP    | AI4Bharat (IndicTrans2, IndicWav2Vec), Whisper, Google Cloud STT/TTS |
-| LLM            | Claude API for conversation management      |
-| Database       | PostgreSQL + PostGIS                        |
-| Cache / Queue  | Redis + Bull                                |
-| Telephony      | Exotel (India) / Twilio                     |
-| SMS Gateway    | MSG91 / Twilio                              |
-| DevOps         | Docker, Kubernetes, GitHub Actions           |
-| Monitoring     | Prometheus + Grafana                        |
+| Aspect | Tool | Purpose |
+|--------|------|---------|
+| **Metrics** | Prometheus + Grafana | Service health, latency, error rates, queue depth |
+| **Logs** | ELK Stack (Elasticsearch, Logstash, Kibana) | Centralized logging, audit trail search |
+| **Tracing** | Jaeger / OpenTelemetry | Distributed request tracing across services |
+| **Alerts** | Grafana Alerts / PagerDuty | Emergency case escalation failures, service downtime, queue backlog |
+| **AI Monitoring** | Custom dashboard | LLM response quality, hallucination detection, latency tracking |
 
-## 6. Offline Strategy
+## 11. Tech Stack Summary
 
-```
-┌─────────────────────────────────────────┐
-│           Online Mode                    │
-│  Full STT/TTS, LLM-powered triage,     │
-│  real-time PHC lookup                    │
-└──────────────────┬──────────────────────┘
-                   │ No connectivity?
-                   ▼
-┌─────────────────────────────────────────┐
-│           Offline Mode                   │
-│  On-device STT (compact model),         │
-│  Decision-tree triage (no LLM),         │
-│  Cached PHC data for district           │
-│  ──────────────────────────────         │
-│  Data queued locally, synced on          │
-│  reconnection                            │
-└─────────────────────────────────────────┘
-```
-
-## 7. Security Design
-
-- **Authentication**: OTP-based login, JWT tokens with short expiry (15 min) + refresh tokens.
-- **Authorization**: Role-based — Patient, Health Worker, Admin.
-- **Data Encryption**: TLS 1.3 in transit, AES-256 at rest, device-level encryption for local cache.
-- **Audit Logging**: All data access and triage decisions are logged with timestamps.
-- **Consent**: Explicit voice/tap consent recorded before data collection.
-- **Data Retention**: Configurable retention policy; users can request deletion.
-
-## 8. Deployment Architecture
-
-```
-┌───────────────────────────────────────────┐
-│              Cloud (AWS / GCP)             │
-│                                           │
-│  ┌─────────┐  ┌─────────┐  ┌──────────┐ │
-│  │ API GW  │  │ K8s     │  │ Managed  │ │
-│  │ (Kong)  │──│ Cluster │──│ DB (RDS) │ │
-│  └─────────┘  └─────────┘  └──────────┘ │
-│                    │                      │
-│              ┌─────┴──────┐               │
-│              │  Services  │               │
-│              │ - Voice    │               │
-│              │ - Triage   │               │
-│              │ - PHC      │               │
-│              │ - Reminder │               │
-│              └────────────┘               │
-└───────────────────────────────────────────┘
-```
-
-- Multi-region deployment for latency (ap-south-1 primary).
-- Auto-scaling based on concurrent voice sessions.
-- CDN for static assets and language model files.
-
-## 9. Future Enhancements
-
-- Integration with wearable devices (smartwatches) for continuous vitals.
-- AI-powered skin condition screening via camera.
-- Predictive analytics for disease outbreak detection at village level.
-- Integration with e-Sanjeevani (government telemedicine platform).
-- Multi-modal input: voice + image (e.g., photo of rash, prescription).
+| Layer | Technology |
+|-------|-----------|
+| **Mobile App** | Flutter (Android + iOS) |
+| **Backend** | Python FastAPI (Screening, Clinical, ABDM) · Node.js (Auth, Notifications, Doctor Review) |
+| **LLM** | Claude API / Azure OpenAI for conversation, risk assessment, care plan generation |
+| **Speech** | Google Cloud Speech-to-Text / Azure Speech Services |
+| **Database** | PostgreSQL (primary) |
+| **Cache / Queue** | Redis + Bull/BullMQ + RabbitMQ |
+| **FHIR** | fhir.resources (Python FHIR R4 library) |
+| **SMS** | MSG91 / Twilio |
+| **Push** | Firebase Cloud Messaging |
+| **DevOps** | Docker · Kubernetes · GitHub Actions |
+| **Monitoring** | Prometheus · Grafana · ELK · Jaeger |
